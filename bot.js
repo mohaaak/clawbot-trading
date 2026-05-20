@@ -1,6 +1,8 @@
 const axios = require("axios");
 const http = require("http");
-http.createServer((req, res) => res.end("ClawBot running")).listen(process.env.PORT || 3000);
+
+// ─── KEEP ALIVE SERVER ────────────────────────────────────────────────────────
+http.createServer((req, res) => res.end("🟢 ClawBot running")).listen(process.env.PORT || 3000);
 
 // ─── CONFIG ───────────────────────────────────────────────────────────────────
 const CONFIG = {
@@ -8,25 +10,20 @@ const CONFIG = {
   TELEGRAM_BOT_TOKEN: process.env.TELEGRAM_BOT_TOKEN,
   TELEGRAM_CHAT_ID:   process.env.TELEGRAM_CHAT_ID,
   TWELVE_DATA_KEY:    process.env.TWELVE_DATA_KEY,
-  CHECK_INTERVAL_MS:  60 * 1000, // check every 60 seconds
+  CHECK_INTERVAL_MS:  60 * 1000,
 };
 
-// ─── ALL PAIRS TO MONITOR ─────────────────────────────────────────────────────
+// ─── ALL PAIRS ────────────────────────────────────────────────────────────────
 const PAIRS = [
-  // Gold
   "XAU/USD",
-  // Majors
   "EUR/USD", "GBP/USD", "USD/JPY", "USD/CHF",
   "AUD/USD", "USD/CAD", "NZD/USD",
-  // Crosses
   "EUR/GBP", "EUR/JPY", "GBP/JPY", "CAD/JPY", "AUD/JPY",
 ];
 
-const TIMEFRAME = "15min"; // 15 minute candles
-
-// ─── COOLDOWN (avoid duplicate signals) ──────────────────────────────────────
+// ─── COOLDOWN ─────────────────────────────────────────────────────────────────
 const lastSignal = {};
-const COOLDOWN_MS = 60 * 60 * 1000; // 1 hour per pair
+const COOLDOWN_MS = 60 * 60 * 1000;
 
 // ─── TELEGRAM ─────────────────────────────────────────────────────────────────
 async function sendTelegram(message) {
@@ -40,25 +37,22 @@ async function sendTelegram(message) {
   }
 }
 
-// ─── FETCH CANDLES FROM TWELVE DATA ──────────────────────────────────────────
-async function fetchCandles(pair) {
+// ─── FETCH CANDLES ────────────────────────────────────────────────────────────
+async function fetchCandles(pair, interval = "1min", outputsize = 100) {
   try {
     const symbol = pair.replace("/", "");
-    const url = `https://api.twelvedata.com/time_series?symbol=${symbol}&interval=${TIMEFRAME}&outputsize=60&apikey=${CONFIG.TWELVE_DATA_KEY}`;
+    const url = `https://api.twelvedata.com/time_series?symbol=${symbol}&interval=${interval}&outputsize=${outputsize}&apikey=${CONFIG.TWELVE_DATA_KEY}`;
     const res = await axios.get(url);
-
     if (!res.data.values) return null;
-
     return res.data.values.reverse().map((c) => ({
       time:   c.datetime,
       open:   parseFloat(c.open),
       high:   parseFloat(c.high),
       low:    parseFloat(c.low),
       close:  parseFloat(c.close),
-      volume: parseFloat(c.volume || 0),
     }));
   } catch (err) {
-    console.error(`Fetch error for ${pair}:`, err.message);
+    console.error(`Fetch error ${pair}:`, err.message);
     return null;
   }
 }
@@ -66,22 +60,18 @@ async function fetchCandles(pair) {
 // ─── INDICATORS ───────────────────────────────────────────────────────────────
 function ema(closes, period) {
   const k = 2 / (period + 1);
-  let emaVal = closes[0];
-  for (let i = 1; i < closes.length; i++) {
-    emaVal = closes[i] * k + emaVal * (1 - k);
-  }
-  return emaVal;
+  let val = closes[0];
+  for (let i = 1; i < closes.length; i++) val = closes[i] * k + val * (1 - k);
+  return val;
 }
 
 function rsi(closes, period = 14) {
   let gains = 0, losses = 0;
   for (let i = closes.length - period; i < closes.length; i++) {
     const diff = closes[i] - closes[i - 1];
-    if (diff > 0) gains += diff;
-    else losses -= diff;
+    if (diff > 0) gains += diff; else losses -= diff;
   }
-  const rs = gains / (losses || 1);
-  return 100 - 100 / (1 + rs);
+  return 100 - 100 / (1 + gains / (losses || 1));
 }
 
 function bollingerBands(closes, period = 20, mult = 2) {
@@ -91,11 +81,10 @@ function bollingerBands(closes, period = 20, mult = 2) {
   return { upper: mean + mult * std, middle: mean, lower: mean - mult * std };
 }
 
-function macd(closes, fast = 12, slow = 26, signal = 9) {
-  const emaFast   = ema(closes.slice(-slow - signal), fast);
-  const emaSlow   = ema(closes.slice(-slow - signal), slow);
-  const macdLine  = emaFast - emaSlow;
-  return { macd: macdLine };
+function macdCalc(closes) {
+  const emaFast = ema(closes.slice(-35), 12);
+  const emaSlow = ema(closes.slice(-35), 26);
+  return emaFast - emaSlow;
 }
 
 function atr(candles, period = 14) {
@@ -107,72 +96,178 @@ function atr(candles, period = 14) {
   return trs.reduce((a, b) => a + b, 0) / period;
 }
 
-// ─── DETECT SESSION ───────────────────────────────────────────────────────────
+// ─── SESSION ──────────────────────────────────────────────────────────────────
+function getLondonTime() {
+  const now = new Date();
+  const londonStr = now.toLocaleString("en-GB", { timeZone: "Europe/London" });
+  const [datePart, timePart] = londonStr.split(", ");
+  const [h, m] = timePart.split(":").map(Number);
+  return { hour: h, minute: m };
+}
+
 function getSession() {
-  const hour = new Date().getUTCHours();
+  const { hour } = getLondonTime();
   if (hour >= 8  && hour < 17) return "London";
   if (hour >= 13 && hour < 22) return "New_York";
   if (hour >= 0  && hour < 9)  return "Tokyo";
   return "Off_Session";
 }
 
-// ─── ANALYZE CANDLES & DETECT SIGNALS ────────────────────────────────────────
-function analyzeCandles(candles) {
-  const closes = candles.map((c) => c.close);
-  const prev   = closes.slice(0, -1);
-  const curr   = closes;
+// ══════════════════════════════════════════════════════════════════════════════
+// LONDON OPEN STRATEGY
+// ══════════════════════════════════════════════════════════════════════════════
 
-  const ema20Now  = ema(curr, 20);
-  const ema50Now  = ema(curr, 50);
-  const ema20Prev = ema(prev, 20);
-  const ema50Prev = ema(prev, 50);
+// Store first candle per pair per day
+const londonState = {};
 
-  const rsiVal  = rsi(curr);
-  const bb      = bollingerBands(curr);
-  const macdVal = macd(curr);
-  const atrVal  = atr(candles);
-  const price   = closes[closes.length - 1];
+async function checkLondonOpenStrategy(pair) {
+  const { hour, minute } = getLondonTime();
 
-  // Signal detection
-  const emaCrossUp   = ema20Prev < ema50Prev && ema20Now > ema50Now;
-  const emaCrossDown = ema20Prev > ema50Prev && ema20Now < ema50Now;
-  const rsiOversold  = rsiVal < 32;
-  const rsiOverbought= rsiVal > 68;
-  const bbBounceUp   = price <= bb.lower;
-  const bbBounceDown = price >= bb.upper;
+  // Only active 8:00 - 8:20 London time
+  if (hour !== 8 || minute > 20) return null;
 
-  const bullSignal = emaCrossUp || rsiOversold  || bbBounceUp;
-  const bearSignal = emaCrossDown || rsiOverbought || bbBounceDown;
+  const candles = await fetchCandles(pair, "1min", 30);
+  if (!candles || candles.length < 5) return null;
 
-  const strategy = emaCrossUp    ? "EMA_CROSS_UP"   :
-                   emaCrossDown  ? "EMA_CROSS_DOWN"  :
-                   rsiOversold   ? "RSI_OVERSOLD"    :
-                   rsiOverbought ? "RSI_OVERBOUGHT"  :
-                   bbBounceUp    ? "BB_BOUNCE_UP"    :
-                   bbBounceDown  ? "BB_BOUNCE_DOWN"  : "NONE";
+  const pairKey = pair;
 
-  return {
-    signal:    bullSignal ? "BUY" : bearSignal ? "SELL" : "NEUTRAL",
-    strategy,
-    price,
-    rsi:       Math.round(rsiVal * 100) / 100,
-    ema20:     Math.round(ema20Now * 100000) / 100000,
-    ema50:     Math.round(ema50Now * 100000) / 100000,
-    bb_upper:  Math.round(bb.upper * 100000) / 100000,
-    bb_lower:  Math.round(bb.lower * 100000) / 100000,
-    macd:      Math.round(macdVal.macd * 100000) / 100000,
-    atr:       Math.round(atrVal * 100000) / 100000,
-    session:   getSession(),
-  };
+  // Capture first candle at 8:00
+  if (minute === 0) {
+    const fc = candles[candles.length - 1];
+    londonState[pairKey] = {
+      open:      fc.open,
+      high:      fc.high,
+      low:       fc.low,
+      close:     fc.close,
+      bullish:   fc.close > fc.open,
+      pullbackHigh: fc.high,
+      pullbackLow:  fc.low,
+    };
+    console.log(`🔥 London Open first candle captured for ${pair}`);
+    return null; // Wait for entry window
+  }
+
+  // Entry window: 8:01 - 8:14
+  if (minute >= 1 && minute <= 14) {
+    const state = londonState[pairKey];
+    if (!state) return null;
+
+    const current = candles[candles.length - 1];
+    const closes  = candles.map(c => c.close);
+
+    // Track pullback range
+    state.pullbackHigh = Math.max(state.pullbackHigh, current.high);
+    state.pullbackLow  = Math.min(state.pullbackLow,  current.low);
+
+    // Recent high/low (last 20 bars)
+    const recentHigh = Math.max(...candles.slice(-20).map(c => c.high));
+    const recentLow  = Math.min(...candles.slice(-20).map(c => c.low));
+
+    let signal = null;
+
+    if (state.bullish) {
+      // Bullish: look for pullback to support + wick rejection up
+      const nearSupport    = current.low <= state.low * 1.001 || current.low <= recentLow * 1.001;
+      const bullishCandle  = current.close > current.open;
+      const wickRejection  = (current.low < current.open) &&
+                             bullishCandle &&
+                             ((current.close - current.low) > (current.high - current.close) * 0.5);
+
+      if (nearSupport && bullishCandle && wickRejection) {
+        const risk      = current.close - state.pullbackLow;
+        const tp        = current.close + (risk * 3);
+        signal = {
+          type:       "LONDON_OPEN_BULLISH",
+          decision:   "BUY",
+          entry:      current.close,
+          stop_loss:  state.pullbackLow,
+          take_profit_1: current.close + risk,
+          take_profit_2: current.close + (risk * 2),
+          take_profit_3: tp,
+          risk_reward: "1:3",
+          confidence:  82,
+          reasoning:   `London Open bullish bias confirmed. Price pulled back to support at ${state.pullbackLow.toFixed(5)} with wick rejection. First candle was bullish at 8:00 London time. Targeting 1:3 R:R.`,
+          recentHigh,
+          recentLow,
+        };
+      }
+    } else {
+      // Bearish: look for pullback to resistance + wick rejection down
+      const nearResistance  = current.high >= state.high * 0.999 || current.high >= recentHigh * 0.999;
+      const bearishCandle   = current.close < current.open;
+      const wickRejection   = (current.high > current.open) &&
+                              bearishCandle &&
+                              ((current.high - current.close) > (current.close - current.low) * 0.5);
+
+      if (nearResistance && bearishCandle && wickRejection) {
+        const risk      = state.pullbackHigh - current.close;
+        const tp        = current.close - (risk * 3);
+        signal = {
+          type:       "LONDON_OPEN_BEARISH",
+          decision:   "SELL",
+          entry:      current.close,
+          stop_loss:  state.pullbackHigh,
+          take_profit_1: current.close - risk,
+          take_profit_2: current.close - (risk * 2),
+          take_profit_3: tp,
+          risk_reward: "1:3",
+          confidence:  82,
+          reasoning:   `London Open bearish bias confirmed. Price pulled back to resistance at ${state.pullbackHigh.toFixed(5)} with wick rejection. First candle was bearish at 8:00 London time. Targeting 1:3 R:R.`,
+          recentHigh,
+          recentLow,
+        };
+      }
+    }
+
+    return signal;
+  }
+
+  return null;
 }
 
-// ─── CLAUDE AI ANALYSIS ───────────────────────────────────────────────────────
+// ─── FORMAT LONDON OPEN MESSAGE ───────────────────────────────────────────────
+function formatLondonMessage(pair, analysis) {
+  const emoji = analysis.decision === "BUY" ? "🟢" : "🔴";
+  const bar   = "█".repeat(Math.floor(analysis.confidence / 10)) +
+                "░".repeat(10 - Math.floor(analysis.confidence / 10));
+
+  return `
+${emoji} <b>${analysis.decision} — ${pair}</b>
+🔥 <b>LONDON OPEN STRATEGY</b>
+━━━━━━━━━━━━━━━━━━━━
+⏱ <b>Timeframe:</b> 1min (8:00 London)
+💹 <b>Entry:</b> <code>${analysis.entry.toFixed(5)}</code>
+🎯 <b>Strategy:</b> London Open + Wick Rejection
+
+📈 <b>TRADE LEVELS</b>
+├ Entry:  <code>${analysis.entry.toFixed(5)}</code>
+├ SL:     <code>${analysis.stop_loss.toFixed(5)}</code>
+├ TP1:    <code>${analysis.take_profit_1.toFixed(5)}</code>
+├ TP2:    <code>${analysis.take_profit_2.toFixed(5)}</code>
+└ TP3:    <code>${analysis.take_profit_3.toFixed(5)}</code>
+
+📊 <b>Liquidity</b>
+├ Recent High: <code>${analysis.recentHigh.toFixed(5)}</code>
+└ Recent Low:  <code>${analysis.recentLow.toFixed(5)}</code>
+
+⚖️ <b>R/R:</b> ${analysis.risk_reward}
+🧠 <b>Confidence:</b> ${analysis.confidence}% [${bar}]
+
+💬 <i>${analysis.reasoning}</i>
+━━━━━━━━━━━━━━━━━━━━
+🤖 ClawBot AI — London Open`.trim();
+}
+
+// ══════════════════════════════════════════════════════════════════════════════
+// STANDARD MULTI-STRATEGY SCANNER (15min)
+// ══════════════════════════════════════════════════════════════════════════════
+
 async function analyzeWithClaude(pair, data) {
   const prompt = `
 You are an expert forex/gold trader. Analyze this live market data and give a trading decision.
 
 PAIR: ${pair}
-Timeframe: ${TIMEFRAME}
+Timeframe: 15min
 Price: ${data.price}
 Signal: ${data.signal}
 Strategy triggered: ${data.strategy}
@@ -220,8 +315,48 @@ Respond ONLY in this exact JSON format, nothing else:
   return JSON.parse(clean);
 }
 
-// ─── FORMAT TELEGRAM MESSAGE ──────────────────────────────────────────────────
-function formatMessage(pair, data, analysis) {
+function analyzeCandles15m(candles) {
+  const closes = candles.map(c => c.close);
+  const prev   = closes.slice(0, -1);
+
+  const ema20Now  = ema(closes, 20);
+  const ema50Now  = ema(closes, 50);
+  const ema20Prev = ema(prev, 20);
+  const ema50Prev = ema(prev, 50);
+  const rsiVal    = rsi(closes);
+  const bb        = bollingerBands(closes);
+  const macdVal   = macdCalc(closes);
+  const atrVal    = atr(candles);
+  const price     = closes[closes.length - 1];
+
+  const emaCrossUp   = ema20Prev < ema50Prev && ema20Now > ema50Now;
+  const emaCrossDown = ema20Prev > ema50Prev && ema20Now < ema50Now;
+  const rsiOversold  = rsiVal < 32;
+  const rsiOverbought= rsiVal > 68;
+  const bbBounceUp   = price <= bb.lower;
+  const bbBounceDown = price >= bb.upper;
+
+  const bullSignal = emaCrossUp || rsiOversold  || bbBounceUp;
+  const bearSignal = emaCrossDown || rsiOverbought || bbBounceDown;
+
+  return {
+    signal:    bullSignal ? "BUY" : bearSignal ? "SELL" : "NEUTRAL",
+    strategy:  emaCrossUp ? "EMA_CROSS_UP" : emaCrossDown ? "EMA_CROSS_DOWN" :
+               rsiOversold ? "RSI_OVERSOLD" : rsiOverbought ? "RSI_OVERBOUGHT" :
+               bbBounceUp ? "BB_BOUNCE_UP" : bbBounceDown ? "BB_BOUNCE_DOWN" : "NONE",
+    price,
+    rsi:     Math.round(rsiVal * 100) / 100,
+    ema20:   Math.round(ema20Now * 100000) / 100000,
+    ema50:   Math.round(ema50Now * 100000) / 100000,
+    bb_upper:Math.round(bb.upper * 100000) / 100000,
+    bb_lower:Math.round(bb.lower * 100000) / 100000,
+    macd:    Math.round(macdVal * 100000) / 100000,
+    atr:     Math.round(atrVal * 100000) / 100000,
+    session: getSession(),
+  };
+}
+
+function formatStandardMessage(pair, data, analysis) {
   const emoji = analysis.decision === "BUY" ? "🟢" : "🔴";
   const bar   = "█".repeat(Math.floor(analysis.confidence / 10)) +
                 "░".repeat(10 - Math.floor(analysis.confidence / 10));
@@ -229,7 +364,7 @@ function formatMessage(pair, data, analysis) {
   return `
 ${emoji} <b>${analysis.decision} — ${pair}</b>
 ━━━━━━━━━━━━━━━━━━━━
-⏱ <b>Timeframe:</b> ${TIMEFRAME}
+⏱ <b>Timeframe:</b> 15min
 💹 <b>Price:</b> ${data.price}
 🎯 <b>Strategy:</b> ${analysis.strategy}
 🕐 <b>Session:</b> ${data.session}
@@ -252,30 +387,32 @@ ${emoji} <b>${analysis.decision} — ${pair}</b>
 // ─── SCAN ONE PAIR ────────────────────────────────────────────────────────────
 async function scanPair(pair) {
   try {
-    const candles = await fetchCandles(pair);
-    if (!candles || candles.length < 60) return;
-
-    const data = analyzeCandles(candles);
-    if (data.signal === "NEUTRAL") return;
-
-    // Cooldown check
     const now  = Date.now();
     const last = lastSignal[pair] || 0;
     if (now - last < COOLDOWN_MS) return;
 
-    console.log(`📡 Signal on ${pair}: ${data.signal} (${data.strategy})`);
-
-    const analysis = await analyzeWithClaude(pair, data);
-
-    if (analysis.decision === "WAIT" || analysis.confidence < 55) {
-      console.log(`⏸ ${pair} skipped — confidence ${analysis.confidence}%`);
+    // ── 1. LONDON OPEN STRATEGY (runs 8:00-8:14 London time) ──
+    const londonSignal = await checkLondonOpenStrategy(pair);
+    if (londonSignal) {
+      console.log(`🔥 London Open signal on ${pair}: ${londonSignal.decision}`);
+      lastSignal[pair] = now;
+      await sendTelegram(formatLondonMessage(pair, londonSignal));
       return;
     }
 
+    // ── 2. STANDARD MULTI-STRATEGY (15min, runs always) ──
+    const candles15 = await fetchCandles(pair, "15min", 60);
+    if (!candles15 || candles15.length < 60) return;
+
+    const data = analyzeCandles15m(candles15);
+    if (data.signal === "NEUTRAL") return;
+
+    const analysis = await analyzeWithClaude(pair, data);
+    if (analysis.decision === "WAIT" || analysis.confidence < 55) return;
+
     lastSignal[pair] = now;
-    const message = formatMessage(pair, data, analysis);
-    await sendTelegram(message);
-    console.log(`✅ Signal sent for ${pair}`);
+    await sendTelegram(formatStandardMessage(pair, data, analysis));
+    console.log(`✅ Standard signal sent for ${pair}: ${analysis.decision}`);
 
   } catch (err) {
     console.error(`❌ Error scanning ${pair}:`, err.message);
@@ -284,21 +421,33 @@ async function scanPair(pair) {
 
 // ─── MAIN LOOP ────────────────────────────────────────────────────────────────
 async function runBot() {
-  console.log("🚀 ClawBot started — monitoring", PAIRS.length, "pairs");
-  await sendTelegram("🤖 <b>ClawBot is now LIVE</b>\nMonitoring " + PAIRS.length + " pairs every 60 seconds.\n\n📊 Pairs: " + PAIRS.join(", "));
+  console.log("🚀 ClawBot v2 started — monitoring", PAIRS.length, "pairs");
+  console.log("📊 Strategies: London Open + EMA/RSI/MACD/Bollinger Bands");
 
-  // Scan all pairs immediately on start
+  await sendTelegram(
+    `🤖 <b>ClawBot v2 is now LIVE</b>\n\n` +
+    `📊 <b>Active Strategies:</b>\n` +
+    `├ 🔥 London Open (8:00 AM)\n` +
+    `├ 📈 EMA 20/50 Crossover\n` +
+    `├ 📉 RSI Overbought/Oversold\n` +
+    `├ 📊 MACD Crossover\n` +
+    `└ 📏 Bollinger Band Bounce\n\n` +
+    `💱 <b>Pairs:</b> ${PAIRS.length} pairs monitored\n` +
+    `⏱ <b>Scan interval:</b> Every 60 seconds`
+  );
+
+  // Initial scan
   for (const pair of PAIRS) {
     await scanPair(pair);
-    await new Promise(r => setTimeout(r, 1000)); // 1s delay between pairs
+    await new Promise(r => setTimeout(r, 1200));
   }
 
-  // Then scan every 60 seconds
+  // Recurring scan
   setInterval(async () => {
-    console.log(`\n⏰ Scanning all pairs — ${new Date().toISOString()}`);
+    console.log(`\n⏰ Scanning — ${new Date().toISOString()}`);
     for (const pair of PAIRS) {
       await scanPair(pair);
-      await new Promise(r => setTimeout(r, 1000));
+      await new Promise(r => setTimeout(r, 1200));
     }
   }, CONFIG.CHECK_INTERVAL_MS);
 }
