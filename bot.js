@@ -1,4 +1,6 @@
 const axios = require("axios");
+const http = require("http");
+http.createServer((req, res) => res.end("ClawBot running")).listen(process.env.PORT || 3000);
 
 // ─── CONFIG ───────────────────────────────────────────────────────────────────
 const CONFIG = {
